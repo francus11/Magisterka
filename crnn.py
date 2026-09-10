@@ -217,35 +217,57 @@ def load_checkpoint(path, model, optimizer, generator):
     return checkpoint["epoch"], checkpoint.get("max_epochs"), checkpoint.get("metrics", [])
 
 def train_pretrain(
+    df_train=None,
+    df_test=None,
     embedding_dim = 128,   # Rozmiar docelowego wektora cech
     batch_size = 8,
     max_epochs = 10,
     learning_rate = 1e-3,
     dropout_p = 0.0,
     weight_decay = 0.0,
-    resume_dir = None,
+    save_dir = None,
     model = None
 ):
+    
+    # =============================================
+    # Prepare output directories
+    # =============================================
+    #region Prepare output directories
+    new_session = False
+    if save_dir is None:
+        # training_crnn_[model]_[encoder]_[optimizer]_[date]
+        output_dir = Path(f"training_crnn_{type(model).__name__}_{type(model.encoder).__name__}_{datetime.now().strftime('%Y%m%d_%H%M%S')}")
+        output_dir.mkdir(parents=True, exist_ok=True)
+        
+    else:
+        output_dir = Path(save_dir)
+        if not output_dir.is_dir():
+            output_dir.mkdir(parents=True, exist_ok=True)
+            new_session = True
+
+    checkpoints_dir = output_dir / "checkpoints"
+    if not checkpoints_dir.exists():
+        checkpoints_dir.mkdir(parents=True, exist_ok=True)
+    
+    latest_checkpoint = output_dir / "latest.pt"
+    metrics_path = output_dir / "metrics.csv"
+    settings_path = output_dir / "session_settings.json"
+    
+    #endregion
+    
     # =============================================
     # Load and preprocess the dataset
     # =============================================
     #region
+    if df_train is None or df_test is None:
+        raise ValueError("df_train i df_test muszą być dostarczone. Nie można wczytać domyślnego zbioru danych.")
     
-    df_words = pd.read_parquet("df_words_preprocessed.parquet")
-    
-    classes = sorted(df_words["user_class"].unique())
-    class_to_idx = {cls: i for i, cls in enumerate(classes)}
-    df_words["user_class"] = df_words["user_class"].map(class_to_idx)
-    
-    df_train, df_val, df_test = common.get_subsets(df_words, test_size=0.2, val_size=0.20)
 
     train_dataset = HandwritingDataset(df_train)
-    val_dataset = HandwritingDataset(df_val)
     test_dataset = HandwritingDataset(df_test)
     
     generator = torch.Generator().manual_seed(common.GLOBAL_SEED)
     train_dataloader = DataLoader(train_dataset, batch_size=batch_size, shuffle=True, generator=generator, collate_fn=collate_fn_pad)
-    val_dataloader = DataLoader(val_dataset, batch_size=batch_size, shuffle=False, generator=generator, collate_fn=collate_fn_pad)
     test_dataloader = DataLoader(test_dataset, batch_size=batch_size, shuffle=False, generator=generator, collate_fn=collate_fn_pad)
 
     #endregion
@@ -270,30 +292,13 @@ def train_pretrain(
     # Prepare output directories and handle resuming from checkpoint
     # =============================================
     #region
-    
-    if resume_dir is None:
-        # training_crnn_[model]_[encoder]_[optimizer]_[date]
-        output_dir = Path(f"training_crnn_{type(model).__name__}_{type(model.encoder).__name__}_{type(optimizer).__name__}_{datetime.now().strftime('%Y%m%d_%H%M%S')}")
-        output_dir.mkdir(parents=True, exist_ok=True)
-        
-    else:
-        output_dir = Path(resume_dir)
-        if not output_dir.is_dir():
-            raise FileNotFoundError(f"Nie znaleziono folderu: {output_dir}")
 
-    checkpoints_dir = output_dir / "checkpoints"
-    checkpoints_dir.mkdir(parents=True, exist_ok=True)
-
-    latest_checkpoint = output_dir / "latest.pt"
-    metrics_path = output_dir / "metrics.csv"
-    settings_path = output_dir / "session_settings.json"
-
-    if resume_dir is not None and settings_path.exists():
+    if not new_session and settings_path.exists():
         with settings_path.open("r", encoding="utf-8") as file:
             session_settings = json.load(file)
         max_epochs = session_settings["max_epochs"]
 
-    if resume_dir is None:
+    if new_session:
         session_settings = {
             "max_epochs": max_epochs,
             "embedding_dim": embedding_dim,
@@ -311,7 +316,7 @@ def train_pretrain(
         }
         save_session_settings(settings_path, session_settings)
 
-    if resume_dir is not None:
+    if not new_session:
         if not latest_checkpoint.exists():
             raise FileNotFoundError(f"Nie znaleziono checkpointu: {latest_checkpoint}")
 
@@ -370,13 +375,9 @@ def train_pretrain(
                     if batch_size_changed:
                         print(f"Rekonstrukcja dataloaderów z nowym batch_size={batch_size}")
                         train_dataloader = DataLoader(train_dataset, batch_size=batch_size, shuffle=True, generator=generator, collate_fn=collate_fn_pad)
-                        val_dataloader = DataLoader(val_dataset, batch_size=batch_size, shuffle=False, generator=generator, collate_fn=collate_fn_pad)
                         test_dataloader = DataLoader(test_dataset, batch_size=batch_size, shuffle=False, generator=generator, collate_fn=collate_fn_pad)
                         print("Dataloadery zostały zaktualizowane.\n")
 
-        
-        if not settings_path.exists() and checkpoint_max_epochs is not None:
-            max_epochs = checkpoint_max_epochs
         print(f"Wznowiono pre-training od epoki {start_epoch + 1}.")
         
     #endregion
@@ -386,7 +387,7 @@ def train_pretrain(
     # =============================================
     #region
 
-    if resume_dir is None:
+    if new_session:
         start_epoch = 0
         metrics_history = []
     
@@ -427,26 +428,26 @@ def train_pretrain(
         
         # ===== validate =====
         model.eval()
-        val_epoch_start_time = time.time()
+        test_epoch_start_time = time.time()
         
         with torch.no_grad():
-            val_running_loss = 0.0
-            val_correct = 0
-            val_total = 0
+            test_running_loss = 0.0
+            test_correct = 0
+            test_total = 0
 
-            for images, labels in val_dataloader:
+            for images, labels in test_dataloader:
                 logits, _ = model(images)
                 loss = criterion(logits, labels)
 
-                val_running_loss += loss.item() * images.size(0)
+                test_running_loss += loss.item() * images.size(0)
                 _, predicted = torch.max(logits, 1)
-                val_total += labels.size(0)
-                val_correct += (predicted == labels).sum().item()
+                test_total += labels.size(0)
+                test_correct += (predicted == labels).sum().item()
 
-            val_epoch_loss = val_running_loss / val_total
-            val_epoch_acc = (val_correct / val_total) * 100
+            test_epoch_loss = test_running_loss / test_total
+            test_epoch_acc = (test_correct / test_total) * 100
         
-        val_epoch_time = time.time() - val_epoch_start_time
+        test_epoch_time = time.time() - test_epoch_start_time
         
         try:
             dropout_value = model.encoder.get_dropout_value()
@@ -461,9 +462,9 @@ def train_pretrain(
             "train_loss": train_epoch_loss,
             "train_accuracy": train_epoch_acc,
             "train_time_seconds": train_epoch_time,
-            "val_loss": val_epoch_loss,
-            "val_accuracy": val_epoch_acc,
-            "val_time_seconds": val_epoch_time,
+            "test_loss": test_epoch_loss,
+            "test_accuracy": test_epoch_acc,
+            "test_time_seconds": test_epoch_time,
         }
         metrics_history.append(epoch_metrics)
 
@@ -488,7 +489,7 @@ def train_pretrain(
         )
 
         print(f"Epoka [{epoch+1}/{max_epochs}] TRAIN | Straty (Loss): {train_epoch_loss:.4f} | Dokładność (Acc): {train_epoch_acc:.2f}% | Czas: {train_epoch_time:.2f}s")
-        print(f"Epoka [{epoch+1}/{max_epochs}] VALIDATION | Straty (Loss): {val_epoch_loss:.4f} | Dokładność (Acc): {val_epoch_acc:.2f}% | Czas: {val_epoch_time:.2f}s")
+        print(f"Epoka [{epoch+1}/{max_epochs}] TEST | Straty (Loss): {test_epoch_loss:.4f} | Dokładność (Acc): {test_epoch_acc:.2f}% | Czas: {test_epoch_time:.2f}s")
 
     #endregion
         
@@ -498,10 +499,17 @@ def train_pretrain(
 
     print("\n--- ZAKOŃCZONO PRE-TRAINING ---")
 
-    torch.save(model.encoder.state_dict(), output_dir / f"{model.__class__.__name__}_encoder_pretrained.pth")
+    torch.save(model.encoder.state_dict(), output_dir / "encoder_pretrained.pth")
     print(f"Zapisano wagi wyuczonego enkodera w folderze: '{output_dir}'")
 
     return model.encoder
 
 if __name__ == "__main__":
-    train_pretrain()
+    df_words = pd.read_parquet("df_words_preprocessed.parquet")
+        
+    classes = sorted(df_words["user_class"].unique())
+    class_to_idx = {cls: i for i, cls in enumerate(classes)}
+    df_words["user_class"] = df_words["user_class"].map(class_to_idx)
+    
+    df_train, df_val, df_test = common.get_subsets(df_words, test_size=0.2, val_size=0.20)
+    train_pretrain(df_train=df_train, df_test=df_val)
