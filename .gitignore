@@ -10,3 +10,4 @@ training_*
 *.pth
 /dataset_another*
 /archive
+training*
