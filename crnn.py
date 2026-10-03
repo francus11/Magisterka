@@ -256,7 +256,7 @@ def train_pretrain(
     #endregion
     
     # =============================================
-    # Load and preprocess the dataset
+    # Load the dataset
     # =============================================
     #region
     if df_train is None or df_test is None:
@@ -426,7 +426,7 @@ def train_pretrain(
         train_epoch_loss = running_loss / total
         train_epoch_acc = (correct / total) * 100
         
-        # ===== validate =====
+        # ===== test =====
         model.eval()
         test_epoch_start_time = time.time()
         
