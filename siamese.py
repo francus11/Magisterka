@@ -197,7 +197,9 @@ def load_checkpoint(path, model, optimizer, scheduler):
     return checkpoint["epoch"], checkpoint.get("max_epochs"), checkpoint.get("metrics", [])
     
 def train_siamese(
-    resume_dir = None,
+    save_dir= None,
+    df_train = None,
+    df_test = None,
     max_epochs = 10,
     samples_per_epoch = 20000,
     batch_size = 8,
@@ -207,42 +209,52 @@ def train_siamese(
     threshold = 0.5,
     weight_decay = 0.0,
     pretrained_encoder = None
-    ):
+    ): 
     # =============================================
-    # Przygotowanie zmiennych dla session_settings
+    # Prepare output directories
     # =============================================
-    # Te zmienne będą używane do inicjalizacji session_settings
-    initial_max_epochs = max_epochs
-    initial_samples_per_epoch = samples_per_epoch
-    initial_batch_size = batch_size
-    initial_learning_rate = learning_rate
-    initial_margin = margin
-    initial_threshold = threshold
+    #region Prepare output directories
+    new_session = False
+    if save_dir is None:
+        # training_siamese_[model]_[pretrained_encoder]_[optimizer]_[date]
+        folder_name = f"training_siamese_{type(model).__name__}_{type(pretrained_model).__name__}_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+        output_dir = Path(folder_name)
+        output_dir.mkdir(parents=True, exist_ok=True)
+    else:
+        output_dir = Path(save_dir)
+        if not output_dir.is_dir():
+            output_dir.mkdir(parents=True, exist_ok=True)
+            new_session = True
+
+    checkpoints_dir = output_dir / "checkpoints"
+    if not checkpoints_dir.exists():
+        checkpoints_dir.mkdir(parents=True, exist_ok=True)
+        
+    latest_checkpoint = output_dir / "latest.pt"
+    metrics_path = output_dir / "metrics.csv"
+    settings_path = output_dir / "session_settings.json"
+    
+    #endregion
     
     # =============================================
-    # Load and preprocess the dataset
+    # Load the dataset
     # =============================================
     #region
-    
-    df_words = pd.read_parquet("df_words_preprocessed.parquet")
-    
-    classes = sorted(df_words["user_class"].unique())
-    class_to_idx = {cls: i for i, cls in enumerate(classes)}
-    df_words["user_class"] = df_words["user_class"].map(class_to_idx)
-    
-    df_train, df_val, df_test = common.get_balanced_disjoint_subsets(df_words, test_size=0.2, val_size=0.20)
+    if df_train is None or df_test is None:
+        raise ValueError("df_train i df_test muszą być dostarczone. Nie można wczytać domyślnego zbioru danych.")
+         
     
     train_dataset = CachedSiameseDataset(df_train, samples_per_epoch=samples_per_epoch)
     train_loader = DataLoader(train_dataset, batch_size=batch_size, shuffle=True, worker_init_fn=worker_init_fn, collate_fn=collate_fn_siamese_pad)
-    val_dataset = CachedSiameseDataset(df_val, samples_per_epoch=int(samples_per_epoch/5))
-    val_loader = DataLoader(val_dataset, batch_size=batch_size, shuffle=False, worker_init_fn=worker_init_fn, collate_fn=collate_fn_siamese_pad)
+    test_dataset = CachedSiameseDataset(df_test, samples_per_epoch=int(samples_per_epoch/5))
+    test_loader = DataLoader(test_dataset, batch_size=batch_size, shuffle=False, worker_init_fn=worker_init_fn, collate_fn=collate_fn_siamese_pad)
     #endregion
     
     # =============================================
     # Initialize the Siamese Network and training components
     # =============================================
     #region
-    
+       
     if pretrained_encoder is not None:
         pretrained_model = pretrained_encoder
     else:
@@ -269,24 +281,9 @@ def train_siamese(
     # =============================================
     #region
     
-    if resume_dir is None:
-        # training_siamese_[model]_[pretrained_encoder]_[optimizer]_[date]
-        folder_name = f"training_siamese_{type(model).__name__}_{type(pretrained_model).__name__}_{type(optimizer).__name__}_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
-        output_dir = Path(folder_name)
-        output_dir.mkdir(parents=True, exist_ok=True)
-    else:
-        output_dir = Path(resume_dir)
-        if not output_dir.is_dir():
-            raise FileNotFoundError(f"Nie znaleziono folderu: {output_dir}")
+    
 
-    checkpoints_dir = output_dir / "checkpoints"
-    checkpoints_dir.mkdir(parents=True, exist_ok=True)
-        
-    latest_checkpoint = output_dir / "latest.pt"
-    metrics_path = output_dir / "metrics.csv"
-    settings_path = output_dir / "session_settings.json"
-
-    if resume_dir is None:
+    if new_session:
         session_settings = {
             "max_epochs": max_epochs,
             "samples_per_epoch": samples_per_epoch,
@@ -294,29 +291,25 @@ def train_siamese(
             "learning_rate": learning_rate,
             "margin": margin,
             "threshold": threshold,
+            "model": type(model).__name__,
+            "encoder": type(pretrained_model).__name__,
+            "optimizer": type(optimizer).__name__,
+            "scheduler": type(scheduler).__name__,
             "pretrained_path": "crnn_encoder_pretrained_70percent.pth",
             "weight_decay": 1e-4,
             "created_at": datetime.now().isoformat(timespec="seconds"),
             "enable_parameter_override": False,
             "parameter_overrides": {},
         }
+        save_session_settings(settings_path, session_settings)
     else:
         if settings_path.exists():
             with settings_path.open("r", encoding="utf-8") as file:
                 session_settings = json.load(file)
             max_epochs = session_settings["max_epochs"]
-            threshold = session_settings["threshold"]
+            threshold = session_settings["threshold"]        
 
-    if resume_dir is None:
-        session_settings.update({
-            "model": type(model).__name__,
-            "encoder": type(pretrained_model).__name__,
-            "optimizer": type(optimizer).__name__,
-            "scheduler": type(scheduler).__name__,
-        })
-        save_session_settings(settings_path, session_settings)
-
-    if resume_dir is not None:
+    if not new_session :
         if not latest_checkpoint.exists():
             raise FileNotFoundError(f"Nie znaleziono checkpointu: {latest_checkpoint}")
 
@@ -380,8 +373,8 @@ def train_siamese(
                         print("Rekonstrukcja datasetów i dataloaderów...")
                         train_dataset = CachedSiameseDataset(df_train, samples_per_epoch=samples_per_epoch)
                         train_loader = DataLoader(train_dataset, batch_size=batch_size, shuffle=True, worker_init_fn=worker_init_fn, collate_fn=collate_fn_siamese_pad)
-                        val_dataset = CachedSiameseDataset(df_val, samples_per_epoch=int(samples_per_epoch/5))
-                        val_loader = DataLoader(val_dataset, batch_size=batch_size, shuffle=False, worker_init_fn=worker_init_fn, collate_fn=collate_fn_siamese_pad)
+                        test_dataset = CachedSiameseDataset(df_val, samples_per_epoch=int(samples_per_epoch/5))
+                        test_loader = DataLoader(test_dataset, batch_size=batch_size, shuffle=False, worker_init_fn=worker_init_fn, collate_fn=collate_fn_siamese_pad)
                         print("Datasety i dataloadery zostały zaktualizowane.\n")
 
         start_epoch, checkpoint_max_epochs, metrics_history = load_checkpoint(
@@ -390,8 +383,6 @@ def train_siamese(
             optimizer,
             scheduler,
         )
-        if not settings_path.exists() and checkpoint_max_epochs is not None:
-            max_epochs = checkpoint_max_epochs
         if max_epochs != scheduler.T_max:
             scheduler.T_max = max_epochs
         print(f"Wznowiono trening od epoki {start_epoch + 1}.")
@@ -403,7 +394,7 @@ def train_siamese(
     # =============================================
     #region
     
-    if resume_dir is None:
+    if new_session:
         start_epoch = 0
         metrics_history = []
     
@@ -459,42 +450,42 @@ def train_siamese(
         train_epoch_loss = train_running_loss / samples_per_epoch
         train_epoch_acc = (train_correct / train_total) * 100
         
-        # ===== validate ===== 
-        val_running_loss = 0.0
-        val_correct = 0
-        val_total = 0
+        # ===== test ===== 
+        test_running_loss = 0.0
+        test_correct = 0
+        test_total = 0
         
-        val_true_positive = 0
-        val_true_negative = 0
-        val_false_positive = 0
-        val_false_negative = 0
+        test_true_positive = 0
+        test_true_negative = 0
+        test_false_positive = 0
+        test_false_negative = 0
         
         model.eval()
-        val_epoch_start_time = time.time()
-        for batch_idx, (img1, img2, labels) in enumerate(val_loader):
+        test_epoch_start_time = time.time()
+        for batch_idx, (img1, img2, labels) in enumerate(test_loader):
             with torch.no_grad():
                 emb1, emb2 = model(img1, img2)
                 loss = criterion(emb1, emb2, labels)
-                val_running_loss += loss.item() * img1.size(0)
+                test_running_loss += loss.item() * img1.size(0)
 
                 distances = F.pairwise_distance(emb1, emb2)
                 predictions = (distances >= threshold).float()
                 
-                val_correct += (predictions == labels).sum().item()
-                val_true_positive += ((predictions == 1.0) & (labels == 1.0)).sum().item()
-                val_true_negative += ((predictions == 0.0) & (labels == 0.0)).sum().item()
-                val_false_positive += ((predictions == 1.0) & (labels == 0.0)).sum().item()
-                val_false_negative += ((predictions == 0.0) & (labels == 1.0)).sum().item()
+                test_correct += (predictions == labels).sum().item()
+                test_true_positive += ((predictions == 1.0) & (labels == 1.0)).sum().item()
+                test_true_negative += ((predictions == 0.0) & (labels == 0.0)).sum().item()
+                test_false_positive += ((predictions == 1.0) & (labels == 0.0)).sum().item()
+                test_false_negative += ((predictions == 0.0) & (labels == 1.0)).sum().item()
                 
-                val_total += labels.size(0)
+                test_total += labels.size(0)
             
-        val_epoch_loss = val_running_loss / samples_per_epoch
-        val_epoch_acc = (val_correct / val_total) * 100
+        test_epoch_loss = test_running_loss / samples_per_epoch
+        test_epoch_acc = (test_correct / test_total) * 100
         current_lr = optimizer.param_groups[0]["lr"]
         
         # ===== metrics ===== 
         
-        val_epoch_time = time.time() - val_epoch_start_time
+        test_epoch_time = time.time() - test_epoch_start_time
         epoch_metrics = {
             "epoch": epoch + 1,
             "learning_rate": current_lr,
@@ -507,13 +498,13 @@ def train_siamese(
             "train_true_negative": train_true_negative,
             "train_false_positive": train_false_positive,
             "train_false_negative": train_false_negative,
-            "val_loss": val_epoch_loss,
-            "val_accuracy": val_epoch_acc,
-            "val_time_seconds": val_epoch_time,
-            "val_true_positive": val_true_positive,
-            "val_true_negative": val_true_negative,
-            "val_false_positive": val_false_positive,
-            "val_false_negative": val_false_negative,
+            "test_loss": test_epoch_loss,
+            "test_accuracy": test_epoch_acc,
+            "test_time_seconds": test_epoch_time,
+            "test_true_positive": test_true_positive,
+            "test_true_negative": test_true_negative,
+            "test_false_positive": test_false_positive,
+            "test_false_negative": test_false_negative,
         }
         metrics_history.append(epoch_metrics)
 
@@ -546,6 +537,7 @@ def train_siamese(
         )
 
         print(f"Epoka [{epoch+1}/{max_epochs}] | Straty (Loss): {train_epoch_loss:.4f} | LR: {current_lr:.6f} | Dokładność (Acc): {train_epoch_acc:.2f}% | Czas: {train_epoch_time:.2f}s")
+        print(f"Epoka [{epoch+1}/{max_epochs}] | Straty (Loss): {test_epoch_loss:.4f} | LR: {current_lr:.6f} | Dokładność (Acc): {test_epoch_acc:.2f}% | Czas: {test_epoch_time:.2f}s")
         
     #endregion
         
@@ -585,6 +577,13 @@ def test_siamese(model, df_test, threshold=0.5):
     return accuracy
     
 if __name__ == "__main__":
+    df_words = pd.read_parquet("df_words_preprocessed.parquet")
+        
+    classes = sorted(df_words["user_class"].unique())
+    class_to_idx = {cls: i for i, cls in enumerate(classes)}
+    df_words["user_class"] = df_words["user_class"].map(class_to_idx)
+    
+    df_train, df_val, df_test = common.get_balanced_disjoint_subsets(df_words, test_size=0.2, val_size=0.20)
     train_siamese()
     # test_model = SiameseNetwork(ResNetEncoder(embedding_dim=128, pretrained=True))
     # test_model.encoder.load_state_dict(torch.load("crnn_siamese.pth"))
