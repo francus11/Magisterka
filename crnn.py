@@ -222,12 +222,15 @@ def train_pretrain(
     embedding_dim = 128,   # Rozmiar docelowego wektora cech
     batch_size = 8,
     max_epochs = 10,
+    patience = 5,
     learning_rate = 1e-3,
     dropout_p = 0.0,
     weight_decay = 0.0,
     save_dir = None,
     model = None
 ):
+    if patience < 1:
+        raise ValueError("patience musi być większe od zera.")
     
     # =============================================
     # Prepare output directories
@@ -250,6 +253,8 @@ def train_pretrain(
         checkpoints_dir.mkdir(parents=True, exist_ok=True)
     
     latest_checkpoint = output_dir / "latest.pt"
+    best_checkpoint = output_dir / "best.pt"
+    best_encoder_path = output_dir / "encoder_pretrained_best.pth"
     metrics_path = output_dir / "metrics.csv"
     settings_path = output_dir / "session_settings.json"
     
@@ -297,10 +302,12 @@ def train_pretrain(
         with settings_path.open("r", encoding="utf-8") as file:
             session_settings = json.load(file)
         max_epochs = session_settings["max_epochs"]
+        patience = session_settings.get("patience", patience)
 
     if new_session:
         session_settings = {
             "max_epochs": max_epochs,
+            "patience": patience,
             "embedding_dim": embedding_dim,
             "batch_size": batch_size,
             "learning_rate": learning_rate,
@@ -320,6 +327,8 @@ def train_pretrain(
         if not latest_checkpoint.exists():
             raise FileNotFoundError(f"Nie znaleziono checkpointu: {latest_checkpoint}")
 
+        start_epoch = 0
+        metrics_history = []
         # Sprawdzenie czy należy nadpisać parametry
         if settings_path.exists():
             with settings_path.open("r", encoding="utf-8") as file:
@@ -341,6 +350,10 @@ def train_pretrain(
                         old_val = max_epochs
                         max_epochs = overrides["max_epochs"]
                         print(f"max_epochs: {old_val} -> {max_epochs}")
+                    if "patience" in overrides:
+                        old_val = patience
+                        patience = overrides["patience"]
+                        print(f"patience: {old_val} -> {patience}")
                     if "embedding_dim" in overrides:
                         old_val = embedding_dim
                         embedding_dim = overrides["embedding_dim"]
@@ -390,11 +403,45 @@ def train_pretrain(
     if new_session:
         start_epoch = 0
         metrics_history = []
+
+    best_test_accuracy = float("-inf")
+    epochs_without_improvement = 0
+    best_epoch = None
+    for past_metrics in metrics_history:
+        if past_metrics["test_accuracy"] > best_test_accuracy:
+            best_test_accuracy = past_metrics["test_accuracy"]
+            best_epoch = past_metrics["epoch"]
+            epochs_without_improvement = 0
+        else:
+            epochs_without_improvement += 1
+
+    if best_epoch is not None and not best_checkpoint.exists():
+        best_epoch_checkpoint = checkpoints_dir / f"checkpoint_epoch_{best_epoch:03d}.pt"
+        if not best_epoch_checkpoint.exists():
+            raise FileNotFoundError(
+                f"Nie znaleziono checkpointu najlepszej epoki: {best_epoch_checkpoint}"
+            )
+        torch.save(
+            torch.load(best_epoch_checkpoint, map_location="cpu", weights_only=False),
+            best_checkpoint,
+        )
+
+    if best_checkpoint.exists() and not best_encoder_path.exists():
+        best_state = torch.load(best_checkpoint, map_location="cpu", weights_only=False)
+        best_encoder_state = {
+            key[len("encoder."):]: value
+            for key, value in best_state["model_state_dict"].items()
+            if key.startswith("encoder.")
+        }
+        torch.save(best_encoder_state, best_encoder_path)
     
     print("--- ROZPOCZĘCIE ETAPU PRE-TRAININGU ---")
     model.train()
     
     for epoch in range(start_epoch, max_epochs):
+        if epochs_without_improvement >= patience:
+            print(f"Early stopping: brak poprawy przez {patience} kolejnych epok.")
+            break
         
         running_loss = 0.0
         correct = 0
@@ -468,6 +515,14 @@ def train_pretrain(
         }
         metrics_history.append(epoch_metrics)
 
+        improved = test_epoch_acc > best_test_accuracy
+        if improved:
+            best_test_accuracy = test_epoch_acc
+            best_epoch = epoch + 1
+            epochs_without_improvement = 0
+        else:
+            epochs_without_improvement += 1
+
         pd.DataFrame(metrics_history).to_csv(metrics_path, index=False)
         save_checkpoint(
             checkpoints_dir / f"checkpoint_epoch_{epoch + 1:03d}.pt",
@@ -487,9 +542,22 @@ def train_pretrain(
             metrics_history,
             generator,
         )
+        if improved:
+            save_checkpoint(
+                best_checkpoint,
+                epoch + 1,
+                max_epochs,
+                model,
+                optimizer,
+                metrics_history,
+                generator,
+            )
+            torch.save(model.encoder.state_dict(), best_encoder_path)
 
         print(f"Epoka [{epoch+1}/{max_epochs}] TRAIN | Straty (Loss): {train_epoch_loss:.4f} | Dokładność (Acc): {train_epoch_acc:.2f}% | Czas: {train_epoch_time:.2f}s")
         print(f"Epoka [{epoch+1}/{max_epochs}] TEST | Straty (Loss): {test_epoch_loss:.4f} | Dokładność (Acc): {test_epoch_acc:.2f}% | Czas: {test_epoch_time:.2f}s")
+        if epochs_without_improvement >= patience:
+            print(f"Early stopping: brak poprawy przez {patience} kolejnych epok.")
 
     #endregion
         
@@ -498,6 +566,12 @@ def train_pretrain(
     # =============================================
 
     print("\n--- ZAKOŃCZONO PRE-TRAINING ---")
+
+    if best_checkpoint.exists():
+        best_state = torch.load(best_checkpoint, map_location="cpu", weights_only=False)
+        model.load_state_dict(best_state["model_state_dict"])
+        print(f"Najlepsza dokładność testowa: {best_test_accuracy:.2f}% (epoka {best_epoch}).")
+        torch.save(model.encoder.state_dict(), best_encoder_path)
 
     torch.save(model.encoder.state_dict(), output_dir / "encoder_pretrained.pth")
     print(f"Zapisano wagi wyuczonego enkodera w folderze: '{output_dir}'")

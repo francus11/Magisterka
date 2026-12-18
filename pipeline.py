@@ -35,19 +35,22 @@ def get_subsets_siamese():
 
 # ===== Classifier Training Functions =====
 def classifier_training_CRNN():
+    df_train, df_val, df_test = get_subsets_classification()
+    save_dir = "training/classifier/CRNN"
+    # save_dir = get_name_with_timestamp(save_dir)
     model = crnn.PretrainCRNNClassifier
-    train_pretrain(max_epochs=15, batch_size=8, learning_rate=1e-3, model=model, resume_dir='training_crnn_PretrainCRNNClassifier_CRNNEncoder_Adam_20260902_203211')
+    train_pretrain(df_train=df_train, df_test=df_val, max_epochs=40, batch_size=8, learning_rate=1e-3, model=model, save_dir=save_dir)
 
-def classifier_training_CRNN_WithDropout():
-    model = crnn.PretrainCRNNClassifier
-    train_pretrain(max_epochs=10, batch_size=8, learning_rate=1e-3, model=model, dropout_p=0.5, resume_dir='training_crnn_PretrainCRNNClassifier_CRNNEncoder_AdamW_20260904_235926')
-
-def classifier_training_ResNetEncoder_NoDropout():
+def classifier_training_ResNetEncoder():
     model = crnn.PretrainResnetClassifier_WithDropout
     df_train, df_val, df_test = get_subsets_classification()
     save_dir = "training/classifier/ResNetEncoder_NoDropout"
     # save_dir = get_name_with_timestamp(save_dir)
-    train_pretrain(df_train=df_train, df_test=df_val, max_epochs=30, batch_size=8, learning_rate=1e-4, dropout_p=0.0, model=model, save_dir=save_dir)
+    train_pretrain(df_train=df_train, df_test=df_val, max_epochs=40, batch_size=8, learning_rate=1e-4, dropout_p=0.0, model=model, save_dir=save_dir)
+
+def classifier_training_CRNN_WithDropout():
+    model = crnn.PretrainCRNNClassifier
+    train_pretrain(max_epochs=10, batch_size=8, learning_rate=1e-3, model=model, dropout_p=0.5, resume_dir='training_crnn_PretrainCRNNClassifier_CRNNEncoder_AdamW_20260904_235926')
 
 def classifier_training_ResNetEncoder_WithDropout():
     model = crnn.PretrainResnetClassifier_WithDropout
@@ -64,9 +67,13 @@ def siamese_training_ResNetEncoder_WithDropout():
     train_siamese(pretrained_encoder=pretrained_encoder, max_epochs=30, samples_per_epoch=20000, batch_size=8, learning_rate=1e-3, margin=1.0, threshold=0.5)
     
 def siamese_training_ResNetEncoder():
+    model = crnn.PretrainResnetClassifier_WithDropout
+    df_train, df_val, df_test = get_subsets_siamese()
+    save_dir = "training/siamese/ResNetEncoder"
+    # save_dir = get_name_with_timestamp(save_dir)
     pretrained_encoder = ResNetEncoder(embedding_dim=128, pretrained=True)
-    pretrained_encoder.load_state_dict(torch.load("PretrainResnetClassifier_encoder_pretrained.pth"))
-    train_siamese(pretrained_encoder=pretrained_encoder, max_epochs=30, samples_per_epoch=20000, batch_size=8, learning_rate=1e-3, margin=1.0, threshold=0.5)
+    pretrained_encoder.load_state_dict(torch.load("training/classifier/ResNetEncoder/encoder_pretrained_best.pth"))
+    train_siamese(save_dir=save_dir, pretrained_encoder=pretrained_encoder, max_epochs=60, samples_per_epoch=40000, batch_size=8, learning_rate=1e-3, margin=1.0, threshold=0.5, df_train=df_train, df_test=df_test)
 
 def siamese_training_CRNN_NoDropout():
     save_dir = "training/siamese/CRNN_NoDropout"
@@ -86,18 +93,26 @@ def siamese_training_CRNN_WithDropout_AdditionalDropout():
     train_siamese(pretrained_encoder=pretrained_encoder, dropout_p=0.5, max_epochs=10, samples_per_epoch=20000, batch_size=8, learning_rate=1e-3, margin=1.0, threshold=0.5, weight_decay=0.00000)
 
 if __name__ == "__main__":
-    siamese_training_CRNN_NoDropout()
-    # siamese_training_CRNN_WithDropout_AdditionalDropout()
+    # ===== Classifiers =====
+    # classifier_training_CRNN()
+    # classifier_training_ResNetEncoder()
+    
+    # ===== Siamese =====
+    siamese_training_ResNetEncoder()
     # siamese_training_CRNN_NoDropout()
+    
+    
+    # ===== Hyperparameters =====
+    
+    # ===== Binary =====
+    # siamese_training_CRNN_NoDropout()
+    # siamese_training_CRNN_WithDropout_AdditionalDropout()
     # classifier_training_ResNetEncoder_WithDropout()
     # classifier_training_CRNN_WithDropout()
     # classifier_training_ResNetEncoder_WithDropout()
-    # classifier_training_CRNN()
-    # classifier_training_ResNetEncoder_NoDropout()
     
     # siamese_training_ResNetEncoder_WithDropout()
     # Example usage of the imported modules
-    # siamese_training_ResNetEncoder()
     # model = PretrainResnetClassifier
     # train_pretrain(max_epochs=30, batch_size=8, learning_rate=1e-3, model=model)
 

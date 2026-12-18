@@ -208,8 +208,12 @@ def train_siamese(
     margin = 1.0,
     threshold = 0.5,
     weight_decay = 0.0,
-    pretrained_encoder = None
+    pretrained_encoder = None,
+    patience = 5,
     ): 
+    if patience < 1:
+        raise ValueError("patience musi być większe od zera.")
+
     # =============================================
     # Prepare output directories
     # =============================================
@@ -231,6 +235,8 @@ def train_siamese(
         checkpoints_dir.mkdir(parents=True, exist_ok=True)
         
     latest_checkpoint = output_dir / "latest.pt"
+    best_checkpoint = output_dir / "best.pt"
+    best_encoder_path = output_dir / "crnn_siamese_best.pth"
     metrics_path = output_dir / "metrics.csv"
     settings_path = output_dir / "session_settings.json"
     
@@ -286,6 +292,7 @@ def train_siamese(
     if new_session:
         session_settings = {
             "max_epochs": max_epochs,
+            "patience": patience,
             "samples_per_epoch": samples_per_epoch,
             "batch_size": batch_size,
             "learning_rate": learning_rate,
@@ -308,6 +315,7 @@ def train_siamese(
                 session_settings = json.load(file)
             max_epochs = session_settings["max_epochs"]
             threshold = session_settings["threshold"]        
+            patience = session_settings.get("patience", patience)
 
     if not new_session :
         if not latest_checkpoint.exists():
@@ -397,11 +405,37 @@ def train_siamese(
     if new_session:
         start_epoch = 0
         metrics_history = []
+
+    best_test_accuracy = float("-inf")
+    epochs_without_improvement = 0
+    best_epoch = None
+    for past_metrics in metrics_history:
+        if past_metrics["test_accuracy"] > best_test_accuracy:
+            best_test_accuracy = past_metrics["test_accuracy"]
+            best_epoch = past_metrics["epoch"]
+            epochs_without_improvement = 0
+        else:
+            epochs_without_improvement += 1
+
+    if best_epoch is not None and not best_checkpoint.exists():
+        best_epoch_checkpoint = checkpoints_dir / f"checkpoint_epoch_{best_epoch:03d}.pt"
+        if not best_epoch_checkpoint.exists():
+            raise FileNotFoundError(
+                f"Nie znaleziono checkpointu najlepszej epoki: {best_epoch_checkpoint}"
+            )
+        torch.save(
+            torch.load(best_epoch_checkpoint, map_location="cpu", weights_only=False),
+            best_checkpoint,
+        )
     
     print("--- ROZPOCZĘCIE ETAPU UCZENIA SIAMESE ---")
     model.train()
     
     for epoch in range(start_epoch, max_epochs):
+        if epochs_without_improvement >= patience:
+            print(f"Early stopping: brak poprawy przez {patience} kolejnych epok.")
+            break
+
         # ===== training ===== 
         
         train_running_loss = 0.0
@@ -508,6 +542,14 @@ def train_siamese(
         }
         metrics_history.append(epoch_metrics)
 
+        improved = test_epoch_acc > best_test_accuracy
+        if improved:
+            best_test_accuracy = test_epoch_acc
+            best_epoch = epoch + 1
+            epochs_without_improvement = 0
+        else:
+            epochs_without_improvement += 1
+
         # Scheduler musi zostać przesunięty po zakończeniu epoki.
         scheduler.step()
 
@@ -535,15 +577,35 @@ def train_siamese(
             scheduler,
             metrics_history,
         )
+        if improved:
+            save_checkpoint(
+                best_checkpoint,
+                epoch + 1,
+                max_epochs,
+                model,
+                optimizer,
+                scheduler,
+                metrics_history,
+            )
+            torch.save(model.encoder.state_dict(), best_encoder_path)
 
         print(f"Epoka [{epoch+1}/{max_epochs}] | Straty (Loss): {train_epoch_loss:.4f} | LR: {current_lr:.6f} | Dokładność (Acc): {train_epoch_acc:.2f}% | Czas: {train_epoch_time:.2f}s")
         print(f"Epoka [{epoch+1}/{max_epochs}] | Straty (Loss): {test_epoch_loss:.4f} | LR: {current_lr:.6f} | Dokładność (Acc): {test_epoch_acc:.2f}% | Czas: {test_epoch_time:.2f}s")
+        if epochs_without_improvement >= patience:
+            print(f"Early stopping: brak poprawy przez {patience} kolejnych epok.")
+            break
         
     #endregion
         
     # =============================================
     # Return final encoder weights and save them
     # =============================================
+
+    if best_checkpoint.exists():
+        best_state = torch.load(best_checkpoint, map_location="cpu", weights_only=False)
+        model.load_state_dict(best_state["model_state_dict"])
+        torch.save(model.encoder.state_dict(), best_encoder_path)
+        print(f"Najlepsza dokładność testowa: {best_test_accuracy:.2f}% (epoka {best_epoch}).")
 
     torch.save(model.encoder.state_dict(), output_dir / "crnn_siamese.pth")
     print(f"Zapisano wagi wyuczonego enkodera w folderze: '{output_dir}'")
