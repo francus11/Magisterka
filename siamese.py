@@ -614,6 +614,12 @@ def train_siamese(
     return model.encoder
 
 def test_siamese(model, df_test, threshold=0.5):
+    """Uruchamia ewaluację przekazanego modelu syjamskiego."""
+    if df_test is None or df_test.empty:
+        raise ValueError("df_test musi zawierać co najmniej jedną próbkę.")
+    if threshold < 0:
+        raise ValueError("threshold musi być większy lub równy zero.")
+
     model.eval()
     test_dataset = CachedSiameseDataset(df_test, samples_per_epoch=len(df_test))
     test_loader = DataLoader(
@@ -623,20 +629,163 @@ def test_siamese(model, df_test, threshold=0.5):
         collate_fn=collate_fn_siamese_pad,
     )
 
+    criterion = ContrastiveLoss(margin=1.0)
+    running_loss = 0.0
     correct = 0
     total = 0
+    true_positive = 0
+    true_negative = 0
+    false_positive = 0
+    false_negative = 0
 
     with torch.no_grad():
         for img1, img2, labels in test_loader:
             emb1, emb2 = model(img1, img2)
+            loss = criterion(emb1, emb2, labels)
+            running_loss += loss.item() * img1.size(0)
+
             distances = F.pairwise_distance(emb1, emb2)
             predictions = (distances >= threshold).float()
             correct += (predictions == labels).sum().item()
             total += labels.size(0)
+            true_positive += ((predictions == 1.0) & (labels == 1.0)).sum().item()
+            true_negative += ((predictions == 0.0) & (labels == 0.0)).sum().item()
+            false_positive += ((predictions == 1.0) & (labels == 0.0)).sum().item()
+            false_negative += ((predictions == 0.0) & (labels == 1.0)).sum().item()
 
-    accuracy = (correct / total) * 100
+    precision = true_positive / (true_positive + false_positive) if (true_positive + false_positive) > 0 else 0.0
+    recall = true_positive / (true_positive + false_negative) if (true_positive + false_negative) > 0 else 0.0
+    specificity = true_negative / (true_negative + false_positive) if (true_negative + false_positive) > 0 else 0.0
+    f1 = 2 * precision * recall / (precision + recall) if (precision + recall) > 0 else 0.0
+    accuracy = (correct / total) * 100 if total > 0 else 0.0
+
     print(f"Dokładność na zbiorze testowym: {accuracy:.2f}%")
-    return accuracy
+    return {
+        "test_loss": running_loss / total if total > 0 else 0.0,
+        "test_accuracy": accuracy,
+        "test_precision": precision * 100,
+        "test_recall": recall * 100,
+        "test_specificity": specificity * 100,
+        "test_f1": f1 * 100,
+        "test_true_positive": true_positive,
+        "test_true_negative": true_negative,
+        "test_false_positive": false_positive,
+        "test_false_negative": false_negative,
+        "test_total": total,
+    }
+
+
+def evaluate_siamese(
+    df_test,
+    checkpoint_path,
+    pretrained_encoder=None,
+    batch_size=8,
+    threshold=0.5,
+    margin=1.0,
+    samples_per_epoch=None,
+    results_path=None,
+):
+    """Ocenia sieć syjamską i zapisuje metryki do pliku JSON."""
+    if df_test is None or df_test.empty:
+        raise ValueError("df_test musi zawierać co najmniej jedną próbkę.")
+    if batch_size < 1:
+        raise ValueError("batch_size musi być większy od zera.")
+    if threshold < 0:
+        raise ValueError("threshold musi być większy lub równy zero.")
+    if margin < 0:
+        raise ValueError("margin musi być większy lub równy zero.")
+
+    checkpoint_path = Path(checkpoint_path)
+    checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+
+    if isinstance(checkpoint, dict) and "model_state_dict" in checkpoint:
+        model_state = checkpoint["model_state_dict"]
+    else:
+        model_state = checkpoint
+    if not isinstance(model_state, dict):
+        raise ValueError("Nieprawidłowy format checkpointu.")
+
+    if pretrained_encoder is None:
+        pretrained_encoder = CRNNEncoder(embedding_dim=128)
+
+    model = SiameseNetwork(pretrained_encoder)
+    if any(str(key).startswith("encoder.") for key in model_state.keys()):
+        model.load_state_dict(model_state)
+    else:
+        model.encoder.load_state_dict(model_state)
+    model.eval()
+
+    pair_count = len(df_test) if samples_per_epoch is None else samples_per_epoch
+    if pair_count < 1:
+        raise ValueError("samples_per_epoch musi być większe od zera.")
+
+    test_dataset = CachedSiameseDataset(df_test, samples_per_epoch=pair_count)
+    test_loader = DataLoader(
+        test_dataset,
+        batch_size=batch_size,
+        shuffle=False,
+        collate_fn=collate_fn_siamese_pad,
+    )
+    criterion = ContrastiveLoss(margin=margin)
+    running_loss = 0.0
+    correct = 0
+    total = 0
+    true_positive = 0
+    true_negative = 0
+    false_positive = 0
+    false_negative = 0
+
+    with torch.no_grad():
+        for img1, img2, labels in test_loader:
+            emb1, emb2 = model(img1, img2)
+            loss = criterion(emb1, emb2, labels)
+            running_loss += loss.item() * img1.size(0)
+
+            distances = F.pairwise_distance(emb1, emb2)
+            predictions = (distances >= threshold).float()
+            correct += (predictions == labels).sum().item()
+            total += labels.size(0)
+            true_positive += ((predictions == 1.0) & (labels == 1.0)).sum().item()
+            true_negative += ((predictions == 0.0) & (labels == 0.0)).sum().item()
+            false_positive += ((predictions == 1.0) & (labels == 0.0)).sum().item()
+            false_negative += ((predictions == 0.0) & (labels == 1.0)).sum().item()
+
+    precision = true_positive / (true_positive + false_positive) if (true_positive + false_positive) > 0 else 0.0
+    recall = true_positive / (true_positive + false_negative) if (true_positive + false_negative) > 0 else 0.0
+    specificity = true_negative / (true_negative + false_positive) if (true_negative + false_positive) > 0 else 0.0
+    f1 = 2 * precision * recall / (precision + recall) if (precision + recall) > 0 else 0.0
+    accuracy = (correct / total) * 100 if total > 0 else 0.0
+
+    results = {
+        "test_loss": running_loss / total if total > 0 else 0.0,
+        "test_accuracy": accuracy,
+        "test_precision": precision * 100,
+        "test_recall": recall * 100,
+        "test_specificity": specificity * 100,
+        "test_f1": f1 * 100,
+        "test_true_positive": true_positive,
+        "test_true_negative": true_negative,
+        "test_false_positive": false_positive,
+        "test_false_negative": false_negative,
+        "test_total": total,
+        "threshold": threshold,
+        "margin": margin,
+    }
+
+    results_path = (
+        Path(results_path)
+        if results_path is not None
+        else checkpoint_path.with_name(f"{checkpoint_path.stem}_evaluation.json")
+    )
+    if results_path.resolve() == checkpoint_path.resolve():
+        raise ValueError("results_path nie może wskazywać na plik checkpointu.")
+
+    results_path.parent.mkdir(parents=True, exist_ok=True)
+    with results_path.open("w", encoding="utf-8") as file:
+        json.dump(results, file, indent=2, ensure_ascii=False)
+
+    print(f"Dokładność na zbiorze testowym: {accuracy:.2f}%")
+    return results
     
 if __name__ == "__main__":
     df_words = pd.read_parquet("df_words_preprocessed.parquet")

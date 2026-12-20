@@ -89,9 +89,9 @@ class PretrainCRNNClassifier(nn.Module):
 
 class PretrainResnetClassifier(nn.Module):
     """Pełny model z nagłówkiem klasyfikacyjnym używany TYLKO do pre-trainingu."""
-    def __init__(self, num_classes, embedding_dim=128):
+    def __init__(self, num_classes, embedding_dim=128, dropout_p=0.0):
         super(PretrainResnetClassifier, self).__init__()
-        self.encoder = ResNetEncoder(embedding_dim=embedding_dim)
+        self.encoder = ResNetEncoder(embedding_dim=embedding_dim, dropout_p=dropout_p)
         # Klasyfikator rzutujący embedding na liczność autorów
         self.classifier = nn.Linear(embedding_dim, num_classes)
 
@@ -180,6 +180,25 @@ class CachedHandwritingDataset(Dataset):
         return self.images[idx], torch.tensor(self.labels[idx], dtype=torch.long)
 
 
+def _remap_class_labels(df_train, df_test):
+    class_to_index = {
+        class_id: index
+        for index, class_id in enumerate(sorted(df_train["user_class"].unique()))
+    }
+    unseen_test_classes = set(df_test["user_class"].unique()) - set(class_to_index)
+    if unseen_test_classes:
+        raise ValueError(
+            "Zbiór testowy zawiera klasy nieobecne w treningowym: "
+            f"{sorted(unseen_test_classes)}"
+        )
+
+    df_train = df_train.copy()
+    df_test = df_test.copy()
+    df_train["user_class"] = df_train["user_class"].map(class_to_index)
+    df_test["user_class"] = df_test["user_class"].map(class_to_index)
+    return df_train, df_test
+
+
 def save_checkpoint(path, epoch, max_epochs, model, optimizer, metrics, generator):
     """Zapisuje kompletny stan pre-trainingu po ukończonej epoce."""
     checkpoint = {
@@ -215,6 +234,75 @@ def load_checkpoint(path, model, optimizer, generator):
     generator.set_state(checkpoint["dataloader_generator_state"])
 
     return checkpoint["epoch"], checkpoint.get("max_epochs"), checkpoint.get("metrics", [])
+
+
+def evaluate_pretrain(
+    df_test,
+    checkpoint_path,
+    model=PretrainResnetClassifier,
+    batch_size=8,
+    results_path=None,
+):
+    """Ocenia klasyfikator i zapisuje metryki do pliku JSON."""
+    if df_test is None or df_test.empty:
+        raise ValueError("df_test musi zawierać co najmniej jedną próbkę.")
+    if batch_size < 1:
+        raise ValueError("batch_size musi być większy od zera.")
+
+    checkpoint_path = Path(checkpoint_path)
+    checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+    if not isinstance(checkpoint, dict) or "model_state_dict" not in checkpoint:
+        raise ValueError("Checkpoint musi zawierać klucz 'model_state_dict'.")
+
+    model_state = checkpoint["model_state_dict"]
+    classifier_weights = model_state.get("classifier.weight")
+    if not isinstance(classifier_weights, torch.Tensor) or classifier_weights.ndim != 2:
+        raise ValueError("Checkpoint nie zawiera wag nagłówka klasyfikacyjnego.")
+
+    model_instance = model(
+        num_classes=classifier_weights.shape[0],
+        embedding_dim=classifier_weights.shape[1],
+        dropout_p=0.0,
+    )
+    model_instance.load_state_dict(model_state)
+    model_instance.eval()
+
+    test_dataloader = DataLoader(
+        HandwritingDataset(df_test),
+        batch_size=batch_size,
+        shuffle=False,
+        collate_fn=collate_fn_pad,
+    )
+    criterion = nn.CrossEntropyLoss()
+    running_loss = 0.0
+    correct = 0
+    total = 0
+
+    with torch.no_grad():
+        for images, labels in test_dataloader:
+            logits, _ = model_instance(images)
+            loss = criterion(logits, labels)
+            running_loss += loss.item() * images.size(0)
+            correct += (logits.argmax(dim=1) == labels).sum().item()
+            total += labels.size(0)
+
+    results = {
+        "test_loss": running_loss / total,
+        "test_accuracy": correct / total * 100,
+    }
+    results_path = (
+        Path(results_path)
+        if results_path is not None
+        else checkpoint_path.with_name(f"{checkpoint_path.stem}_evaluation.json")
+    )
+    if results_path.resolve() == checkpoint_path.resolve():
+        raise ValueError("results_path nie może wskazywać na plik checkpointu.")
+
+    with results_path.open("w", encoding="utf-8") as file:
+        json.dump(results, file, indent=2, ensure_ascii=False)
+
+    return results
+
 
 def train_pretrain(
     df_train=None,
@@ -267,6 +355,7 @@ def train_pretrain(
     if df_train is None or df_test is None:
         raise ValueError("df_train i df_test muszą być dostarczone. Nie można wczytać domyślnego zbioru danych.")
     
+    df_train, df_test = _remap_class_labels(df_train, df_test)
 
     train_dataset = HandwritingDataset(df_train)
     test_dataset = HandwritingDataset(df_test)

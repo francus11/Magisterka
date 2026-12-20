@@ -1,7 +1,7 @@
 import torch
-from siamese import train_siamese
+from siamese import train_siamese, evaluate_siamese
 from pre_trained_models import ResNetEncoder
-from crnn import train_pretrain
+from crnn import train_pretrain, evaluate_pretrain
 from crnn import PretrainResnetClassifier
 import crnn
 import common
@@ -12,6 +12,7 @@ def get_name_with_timestamp(base_name):
     from datetime import datetime
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     return f"{base_name}_{timestamp}"
+
 
 # ===== subsets =====
 def get_dataframe():
@@ -25,13 +26,16 @@ def get_dataframe():
 
 def get_subsets_classification():
     df = get_dataframe()
-    df_train, df_val, df_test = common.get_subsets(df, test_size=0.2, val_size=0.20)
+    df_train_val, _, df_test = common.get_balanced_disjoint_subsets(df, test_size=0.1, val_size=0.0)
+    df_train, df_val = common.get_subsets(df_train_val, test_size=0.33, val_size=0.0)
     return df_train, df_val, df_test
 
 def get_subsets_siamese():
     df = get_dataframe()
-    df_train, df_val, df_test = common.get_balanced_disjoint_subsets(df, test_size=0.2, val_size=0.20)
+    df_train_val, _, df_test = common.get_balanced_disjoint_subsets(df, test_size=0.1, val_size=0.0)
+    df_train, df_val, _ = common.get_balanced_disjoint_subsets(df_train_val, test_size=0.0, val_size=0.33)
     return df_train, df_val, df_test
+
 
 # ===== Classifier Training Functions =====
 def classifier_training_CRNN():
@@ -44,7 +48,7 @@ def classifier_training_CRNN():
 def classifier_training_ResNetEncoder():
     model = crnn.PretrainResnetClassifier_WithDropout
     df_train, df_val, df_test = get_subsets_classification()
-    save_dir = "training/classifier/ResNetEncoder_NoDropout"
+    save_dir = "training/classifier/ResNetEncoder"
     # save_dir = get_name_with_timestamp(save_dir)
     train_pretrain(df_train=df_train, df_test=df_val, max_epochs=40, batch_size=8, learning_rate=1e-4, dropout_p=0.0, model=model, save_dir=save_dir)
 
@@ -60,12 +64,8 @@ def classifier_training_ResNetEncoder_WithDropout():
 #     model = crnn.PretrainResnetClassifier_WithDropout
 #     train_pretrain(dropout_p=0.5, max_epochs=15, batch_size=8, learning_rate=1e-4, model=model)
 
+
 # ===== Siamese Training Functions =====
-def siamese_training_ResNetEncoder_WithDropout():
-    pretrained_encoder = crnn.ResNetEncoder(embedding_dim=128, pretrained=True, dropout_p=0.5)
-    pretrained_encoder.load_state_dict(torch.load("training_crnn_PretrainResnetClassifier_WithDropout_ResNetEncoder_Adam_20260901_070459/PretrainResnetClassifier_WithDropout_encoder_pretrained.pth"))
-    train_siamese(pretrained_encoder=pretrained_encoder, max_epochs=30, samples_per_epoch=20000, batch_size=8, learning_rate=1e-3, margin=1.0, threshold=0.5)
-    
 def siamese_training_ResNetEncoder():
     model = crnn.PretrainResnetClassifier_WithDropout
     df_train, df_val, df_test = get_subsets_siamese()
@@ -74,6 +74,12 @@ def siamese_training_ResNetEncoder():
     pretrained_encoder = ResNetEncoder(embedding_dim=128, pretrained=True)
     pretrained_encoder.load_state_dict(torch.load("training/classifier/ResNetEncoder/encoder_pretrained_best.pth"))
     train_siamese(save_dir=save_dir, pretrained_encoder=pretrained_encoder, max_epochs=60, samples_per_epoch=40000, batch_size=8, learning_rate=1e-3, margin=1.0, threshold=0.5, df_train=df_train, df_test=df_test)
+
+def siamese_training_ResNetEncoder_WithDropout():
+    pretrained_encoder = crnn.ResNetEncoder(embedding_dim=128, pretrained=True, dropout_p=0.5)
+    pretrained_encoder.load_state_dict(torch.load("training_crnn_PretrainResnetClassifier_WithDropout_ResNetEncoder_Adam_20260901_070459/PretrainResnetClassifier_WithDropout_encoder_pretrained.pth"))
+    train_siamese(pretrained_encoder=pretrained_encoder, max_epochs=30, samples_per_epoch=20000, batch_size=8, learning_rate=1e-3, margin=1.0, threshold=0.5)
+    
 
 def siamese_training_CRNN_NoDropout():
     save_dir = "training/siamese/CRNN_NoDropout"
@@ -94,11 +100,11 @@ def siamese_training_CRNN_WithDropout_AdditionalDropout():
 
 if __name__ == "__main__":
     # ===== Classifiers =====
-    # classifier_training_CRNN()
-    # classifier_training_ResNetEncoder()
+    classifier_training_CRNN()
+    classifier_training_ResNetEncoder()
     
     # ===== Siamese =====
-    siamese_training_ResNetEncoder()
+    # siamese_training_ResNetEncoder()
     # siamese_training_CRNN_NoDropout()
     
     
@@ -116,4 +122,11 @@ if __name__ == "__main__":
     # model = PretrainResnetClassifier
     # train_pretrain(max_epochs=30, batch_size=8, learning_rate=1e-3, model=model)
 
+    # _, _, df_test = get_subsets_classification()    
+    # # evaluate_pretrain(df_test=df_test, checkpoint_path='training/classifier/ResNetEncoder/best.pt')
+    # evaluate_pretrain(df_test=df_test, checkpoint_path='training/classifier/ResNetEncoder/encoder_pretrained_best.pth')
     
+    # _, _, df_test = get_subsets_siamese()
+    # pretrained_encoder = ResNetEncoder(embedding_dim=128, pretrained=True)
+    # pretrained_encoder.load_state_dict(torch.load("training/classifier/ResNetEncoder/encoder_pretrained_best.pth"))
+    # evaluate_siamese(df_test=df_test, checkpoint_path='training/siamese/ResNetEncoder/crnn_siamese_best.pth', pretrained_encoder=pretrained_encoder)
